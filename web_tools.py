@@ -1,4 +1,10 @@
-"""安全性を考慮した web_search / web_fetch ツール実装。"""
+"""安全性を考慮した web_search / web_fetch ツール実装。
+
+DNS rebinding 対策:
+- リクエストごとにホスト名を1回だけ名前解決し、最初に出てきたグローバルIPだけを採用
+- HTTP/HTTPS ともに、その IP にだけ接続(SNI / Host ヘッダーは元のホスト名を維持)
+- リダイレクトの hop ごとに再検証・再ピン留めを行う
+"""
 
 from __future__ import annotations
 
@@ -9,11 +15,13 @@ import json
 import mimetypes
 import re
 import socket
+import ssl
+import urllib.parse
 from html.parser import HTMLParser
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
-import requests
+import urllib3
 
 
 class ToolError(RuntimeError):
@@ -244,6 +252,7 @@ class WebTools:
         self.max_fetch_chars = _bounded_int(env.get("WEB_FETCH_MAX_CHARS", "12000"), 2000, 20000)
         self.max_fetch_bytes = _bounded_int(env.get("WEB_FETCH_MAX_BYTES", "4000000"), 100_000, 20_000_000)
         self.max_image_bytes = _bounded_int(env.get("VISION_MAX_IMAGE_BYTES", "8000000"), 100_000, 20_000_000)
+        self.require_https = _bounded_bool(env.get("WEB_FETCH_REQUIRE_HTTPS", "false"))
         self.brave_api_key = (
             env.get("BRAVE_SEARCH_API_KEY", "").strip()
             or env.get("BRAVE_API_KEY", "").strip()
@@ -413,83 +422,210 @@ class WebTools:
         url: str,
         params: Optional[Dict[str, Any]] = None,
         headers: Optional[Dict[str, str]] = None,
-    ) -> requests.Response:
+    ) -> "_PinnedResponse":
         current_url = url
-        for _ in range(4):
-            _validate_public_url(current_url)
-            response: Optional[requests.Response] = None
+        max_redirects = 4
+        for hop in range(max_redirects):
+            parsed = _validate_public_url(current_url, require_https=self.require_https)
+            request_headers = {
+                "User-Agent": self.user_agent,
+                "Accept": "text/html,application/json,text/plain,*/*",
+            }
+            if headers:
+                request_headers.update(headers)
+            # DNS rebinding 対策: hostname を解決して「最初のグローバルIP」だけを採用。
+            # urllib3 の Pool に IP を渡して接続先固定。HTTPS の SNI / Host は元ホスト名を維持。
+            ip = _resolve_global_ip(parsed.hostname)
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            path = parsed.path or "/"
+            if parsed.query:
+                path = f"{path}?{parsed.query}"
+            if hop == 0 and params:
+                # 元のURLにクエリを付ける(初回のみ)
+                sep = "&" if parsed.query else "?"
+                path = f"{path}{sep}{urllib.parse.urlencode(params)}"
+
             try:
-                request_headers = {
-                    "User-Agent": self.user_agent,
-                    "Accept": "text/html,application/json,text/plain,*/*",
-                }
-                if headers:
-                    request_headers.update(headers)
-                response = requests.get(
-                    current_url,
-                    params=params if current_url == url else None,
+                if parsed.scheme == "https":
+                    ssl_context = ssl.create_default_context()
+                    ssl_context.check_hostname = True
+                    ssl_context.verify_mode = ssl.CERT_REQUIRED
+                    pool = urllib3.HTTPSConnectionPool(
+                        host=ip,
+                        port=port,
+                        server_hostname=parsed.hostname,
+                        ssl_context=ssl_context,
+                        timeout=urllib3.Timeout(connect=5.0, read=self.timeout),
+                        maxsize=1,
+                        retries=False,
+                        assert_hostname=parsed.hostname,
+                    )
+                else:
+                    pool = urllib3.HTTPConnectionPool(
+                        host=ip,
+                        port=port,
+                        timeout=urllib3.Timeout(connect=5.0, read=self.timeout),
+                        maxsize=1,
+                        retries=False,
+                    )
+                # Host ヘッダーで元ホスト名を必ず伝える(IP 直書きでも virtual host / SNI と一致)
+                request_headers["Host"] = parsed.hostname
+                urllib3_response = pool.urlopen(
+                    "GET",
+                    path,
                     headers=request_headers,
-                    timeout=(5, self.timeout),
-                    allow_redirects=False,
-                    stream=True,
+                    redirect=False,
+                    preload_content=False,
                 )
-                if response.is_redirect or response.status_code in {301, 302, 303, 307, 308}:
-                    location = response.headers.get("location")
-                    response.close()
-                    if not location:
-                        raise ToolError("リダイレクト先が見つかりません。")
-                    current_url = urljoin(current_url, location)
-                    continue
-                response.raise_for_status()
-                return response
-            except requests.RequestException as exc:
-                if response is not None:
-                    response.close()
-                status = getattr(exc.response, "status_code", None)
-                detail = f"HTTP {status}" if status else type(exc).__name__
-                raise ToolError(f"URLへのアクセスに失敗しました（{detail}）。") from exc
+            except urllib3.exceptions.HTTPError as exc:
+                raise ToolError(f"URLへのアクセスに失敗しました（{type(exc).__name__}）。") from exc
+
+            status = urllib3_response.status
+            location = urllib3_response.headers.get("location") if urllib3_response.headers else None
+            if status in {301, 302, 303, 307, 308} and location:
+                urllib3_response.release_conn()
+                try:
+                    pool.close()
+                except Exception:
+                    pass
+                current_url = urljoin(current_url, location)
+                continue
+            if status >= 400:
+                detail = f"HTTP {status}"
+                urllib3_response.release_conn()
+                try:
+                    pool.close()
+                except Exception:
+                    pass
+                raise ToolError(f"URLへのアクセスに失敗しました（{detail}）。")
+            # 正常系: レスポンスをラップして返す(後段の _read_limited が iter_content を読む)
+            return _PinnedResponse(
+                raw=urllib3_response,
+                pool=pool,
+                url=current_url,
+                pinned_ip=ip,
+            )
 
         raise ToolError("リダイレクトが多すぎます。")
 
     @staticmethod
-    def _read_limited(response: requests.Response, limit: int) -> bytes:
-        content_length = response.headers.get("content-length")
-        if content_length and content_length.isdigit() and int(content_length) > limit:
+    def _read_limited(response: "_PinnedResponse", limit: int) -> bytes:
+        content_length_header = response.headers.get("content-length")
+        if content_length_header and content_length_header.isdigit() and int(content_length_header) > limit:
             raise ToolError(f"取得データが大きすぎます（上限 {limit} bytes）。")
 
         chunks: List[bytes] = []
         total = 0
-        for chunk in response.iter_content(chunk_size=64 * 1024):
-            if not chunk:
-                continue
-            total += len(chunk)
-            if total > limit:
-                raise ToolError(f"取得データが大きすぎます（上限 {limit} bytes）。")
-            chunks.append(chunk)
+        try:
+            for chunk in response.raw.stream(64 * 1024, decode_content=True):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > limit:
+                    raise ToolError(f"取得データが大きすぎます（上限 {limit} bytes）。")
+                chunks.append(chunk)
+        finally:
+            response.raw.release_conn()
         return b"".join(chunks)
 
 
-def _validate_public_url(url: str) -> None:
+def _validate_public_url(url: str, require_https: bool = False) -> "urllib.parse.ParseResult":
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ToolError("http または https のURLだけ取得できます。")
+    if require_https and parsed.scheme != "https":
+        raise ToolError("HTTPSのURLだけ取得できます。")
     if parsed.username or parsed.password:
         raise ToolError("認証情報を含むURLは取得できません。")
+    return parsed
 
-    hostname = parsed.hostname
+
+def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """プライベート/ループバック/リンクローカル/マルチキャスト等を除外。"""
+    return (
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
+
+
+def _resolve_global_ip(hostname: str) -> str:
+    """ホスト名を解決し、最初に得られた『公開IP』だけを文字列で返す。
+
+    DNS rebinding 対策: 接続に使うIPを固定し、後のリクエストが別のIPに
+    名前解決し直しても到達先が変わらないようにする。
+    """
+    # 既にIPリテラルならそのまま返す(チェック付き)
     try:
-        addresses = {ipaddress.ip_address(hostname)}
+        ip_obj = ipaddress.ip_address(hostname)
+        if not _is_public_ip(ip_obj):
+            raise ToolError("ローカル・プライベートネットワークのURLは取得できません。")
+        return ip_obj.compressed
     except ValueError:
-        try:
-            addresses = {
-                ipaddress.ip_address(info[4][0])
-                for info in socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
-            }
-        except socket.gaierror as exc:
-            raise ToolError(f"ホスト名を解決できません: {hostname}") from exc
+        pass
 
-    if not addresses or any(not address.is_global for address in addresses):
-        raise ToolError("ローカル・プライベートネットワークのURLは取得できません。")
+    try:
+        infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ToolError(f"ホスト名を解決できません: {hostname}") from exc
+
+    candidates: List[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_str = sockaddr[0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if _is_public_ip(ip_obj):
+            candidates.append(ip_obj.compressed)
+
+    if not candidates:
+        raise ToolError(
+            "ローカル・プライベートネットワークのURLは取得できません。"
+        )
+    # 最初に出てきた公開IPを採用。決定的(deterministic)な順序 = getaddrinfo の順。
+    # rebinding 攻撃者は getaddrinfo を途中で書き換える可能性があるが、
+    # この関数を抜けた瞬間にIPを文字列として固定し、以後一切再解決しないため無害化される。
+    return candidates[0]
+
+
+def _pin_url(parsed: "urllib.parse.ParseResult", ip: str) -> str:
+    """URL のホスト部だけをIPに差し替える(SNI は呼び出し側で別途 host を指定)。"""
+    port = parsed.port
+    if port is None:
+        netloc = ip
+    else:
+        # IPv6 は brackets で囲む必要がある
+        netloc = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
+    return urllib.parse.urlunparse(parsed._replace(netloc=netloc))
+
+
+class _PinnedResponse:
+    """urllib3 の HTTPResponse を requests 風に包む薄いラッパー。"""
+
+    def __init__(self, raw, pool, url: str, pinned_ip: str) -> None:
+        self.raw = raw
+        self._pool = pool
+        self.url = url
+        self.pinned_ip = pinned_ip
+        # urllib3 の HTTPResponse.headers は HTTPHeaderDict、.get で値を返す
+        self.headers = raw.headers
+
+    def close(self) -> None:
+        try:
+            self.raw.release_conn()
+        finally:
+            try:
+                self._pool.close()
+            except Exception:
+                pass
 
 
 def _bounded_int(value: Any, default: int, minimum: int, maximum: Optional[int] = None) -> int:
@@ -500,6 +636,15 @@ def _bounded_int(value: Any, default: int, minimum: int, maximum: Optional[int] 
     if maximum is None:
         maximum = parsed
     return max(minimum, min(parsed, maximum))
+
+
+def _bounded_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    text = str(value).strip().lower()
+    return text in {"1", "true", "yes", "on"}
 
 
 def _bounded_float(value: Any, minimum: float, maximum: float) -> float:

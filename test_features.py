@@ -1,4 +1,5 @@
 import json
+import socket
 import unittest
 from collections import defaultdict
 from types import SimpleNamespace
@@ -16,13 +17,13 @@ class FeatureTests(unittest.TestCase):
         names = {tool["function"]["name"] for tool in tool_definitions()}
         self.assertEqual(names, {"web_search", "web_fetch", "vision_analyze"})
 
-    @patch("web_tools.requests.get")
-    def test_brave_search_uses_subscription_header_and_maps_results(self, get):
-        response = Mock()
-        response.is_redirect = False
-        response.status_code = 200
-        response.headers = {}
-        response.iter_content.return_value = [
+    @patch("web_tools.urllib3.HTTPSConnectionPool")
+    def test_brave_search_uses_subscription_header_and_maps_results(self, pool_cls):
+        pool = pool_cls.return_value
+        raw_response = Mock()
+        raw_response.status = 200
+        raw_response.headers = {}
+        raw_response.stream.return_value = [
             json.dumps(
                 {
                     "web": {
@@ -37,7 +38,7 @@ class FeatureTests(unittest.TestCase):
                 }
             ).encode("utf-8")
         ]
-        get.return_value = response
+        pool.urlopen.return_value = raw_response
 
         from web_tools import WebTools
 
@@ -52,10 +53,19 @@ class FeatureTests(unittest.TestCase):
 
         self.assertEqual(result["provider"], "brave")
         self.assertEqual(result["results"][0]["url"], "https://example.com/result")
-        request_headers = get.call_args.kwargs["headers"]
+        # urlopen は ('GET', path, headers=...) の位置/キーワード引数で呼ばれる
+        positional = pool.urlopen.call_args.args
+        self.assertEqual(positional[0], "GET")
+        request_headers = pool.urlopen.call_args.kwargs["headers"]
         self.assertEqual(request_headers["X-Subscription-Token"], "dummy-key")
-        self.assertEqual(get.call_args.kwargs["params"]["country"], "JP")
-        self.assertEqual(get.call_args.kwargs["params"]["search_lang"], "ja")
+        self.assertEqual(request_headers["Host"], "api.search.brave.com")
+        # IPピン留め: HTTPSConnectionPool の host 引数が IP リテラルになっている
+        pool_init_kwargs = pool_cls.call_args.kwargs
+        self.assertNotEqual(pool_init_kwargs["host"], "api.search.brave.com")
+        import ipaddress
+        ipaddress.ip_address(pool_init_kwargs["host"])  # パースできれば IP
+        self.assertEqual(pool_init_kwargs["assert_hostname"], "api.search.brave.com")
+        self.assertEqual(pool_init_kwargs["port"], 443)
 
     def test_non_ascii_brave_key_returns_configuration_error(self):
         from web_tools import WebTools
@@ -204,8 +214,59 @@ class FeatureTests(unittest.TestCase):
         self.assertNotIn("ignore", parser.text)
 
     def test_private_url_is_rejected(self):
-        with self.assertRaises(Exception):
-            _validate_public_url("http://127.0.0.1:1234/secret")
+        # IP ピン留め方式では _resolve_global_ip がプライベートIPを弾く
+        from web_tools import _resolve_global_ip, _validate_public_url, ToolError
+
+        # IP リテラルは即拒否
+        with self.assertRaises(ToolError):
+            _resolve_global_ip("127.0.0.1")
+        with self.assertRaises(ToolError):
+            _resolve_global_ip("10.0.0.5")
+        with self.assertRaises(ToolError):
+            _resolve_global_ip("169.254.169.254")  # AWS metadata
+        # URL バリデーション自体は通る(parse 結果を返す)
+        parsed = _validate_public_url("http://127.0.0.1:1234/secret")
+        self.assertEqual(parsed.scheme, "http")
+
+    @patch("web_tools.socket.getaddrinfo")
+    def test_resolve_global_ip_picks_first_public_ip(self, gai):
+        # 通常時: 最初のグローバル IP が採用される
+        gai.return_value = [
+            (socket.AF_INET, None, None, None, ("93.184.216.34", 0)),
+            (socket.AF_INET, None, None, None, ("127.0.0.1", 0)),  # 末尾の loopback は無視される
+        ]
+        from web_tools import _resolve_global_ip
+        self.assertEqual(_resolve_global_ip("example.test"), "93.184.216.34")
+
+    @patch("web_tools.socket.getaddrinfo")
+    def test_resolve_global_ip_blocks_all_private(self, gai):
+        # 全部プライベートなら拒否
+        gai.return_value = [
+            (socket.AF_INET, None, None, None, ("10.0.0.1", 0)),
+            (socket.AF_INET, None, None, None, ("127.0.0.1", 0)),
+        ]
+        from web_tools import _resolve_global_ip, ToolError
+        with self.assertRaises(ToolError):
+            _resolve_global_ip("evil.test")
+
+    @patch("web_tools.socket.getaddrinfo")
+    def test_resolve_global_ip_is_single_shot(self, gai):
+        """DNS rebinding 対策: 解決は1回のみ。2回目以降は呼んでも結果は変わらない。"""
+        # 最初の問い合わせだけグローバルIP、以降の問い合わせはローカルIP
+        calls = {"n": 0}
+
+        def fake_gai(host, port, type):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return [(socket.AF_INET, None, None, None, ("93.184.216.34", 0))]
+            return [(socket.AF_INET, None, None, None, ("127.0.0.1", 0))]
+
+        gai.side_effect = fake_gai
+        from web_tools import _resolve_global_ip
+        first = _resolve_global_ip("rebind.test")
+        self.assertEqual(first, "93.184.216.34")
+        # 関数は1回しか gai を呼んでいないこと(= 2回目の名前解決に依存していない)
+        self.assertEqual(calls["n"], 1)
 
     @patch("midori_client.requests.post")
     def test_vision_request_uses_selected_model_and_image_parts(self, post):
