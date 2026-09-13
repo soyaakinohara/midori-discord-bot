@@ -4,6 +4,7 @@ import re
 import asyncio
 import logging
 import threading
+import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional
@@ -354,7 +355,15 @@ class MidoriDiscordBot(commands.Bot):
                     return original_url
         return candidate
 
-    def _dispatch_tool(self, name: str, arguments: Dict[str, Any]) -> str:
+    @staticmethod
+    def _opencode_session_id(channel_id: Optional[str] = None) -> Optional[str]:
+        """OpenCode Go の x-opencode-session 用にチャンネルごとの安定IDを作る。
+        再起動しても同じチャンネルは同じIDになり、ルーティング affinity が保たれる。"""
+        if not channel_id:
+            return None
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"midori-discord-bot:{channel_id}"))
+
+    def _dispatch_tool(self, name: str, arguments: Dict[str, Any], channel_id: Optional[str] = None) -> str:
         """LLMのtool_callを許可されたローカルツールへ振り分ける。"""
         if name in {"web_search", "web_fetch"}:
             return self.web_tools.run(name, arguments)
@@ -365,7 +374,12 @@ class MidoriDiscordBot(commands.Bot):
                 question = str(arguments.get("question", "")).strip()
                 model = arguments.get("model")
                 image_data_url = self.web_tools.fetch_image_as_data_url(image_url)
-                result = self.midori.vision_analyze(image_data_url, question, model=model)
+                result = self.midori.vision_analyze(
+                    image_data_url,
+                    question,
+                    model=model,
+                    session_id=self._opencode_session_id(channel_id),
+                )
                 return json.dumps(
                     {"result": result[:12000], "model": model or self.midori.opencode_go_vision_model},
                     ensure_ascii=False,
@@ -394,7 +408,7 @@ class MidoriDiscordBot(commands.Bot):
                     channel_id,
                     str(resolved_arguments.get("image_url", "")),
                 )
-            return self._dispatch_tool(name, resolved_arguments)
+            return self._dispatch_tool(name, resolved_arguments, channel_id=channel_id)
 
         loop = asyncio.get_running_loop()
         try:

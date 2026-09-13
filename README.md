@@ -50,6 +50,8 @@ OPENCODE_GO_API_KEY=
 OPENCODE_GO_URL=https://opencode.ai/zen/go/v1/chat/completions
 OPENCODE_GO_VISION_MODEL=kimi-k2.5
 OPENCODE_GO_VISION_FALLBACK_MODEL=kimi-k2.6
+# OpenCode Go の x-opencode-session を固定したい場合だけ設定（省略時は自動生成・チャンネルごとに安定）
+OPENCODE_GO_SESSION_ID=
 
 # web_search 用（未設定時はDuckDuckGo HTML検索にフォールバック）
 BRAVE_SEARCH_API_KEY=

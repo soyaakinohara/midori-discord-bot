@@ -2,6 +2,7 @@ import copy
 import json
 import os
 import re
+import uuid
 from typing import Any, Callable, Dict, List, Optional
 
 import requests
@@ -63,6 +64,12 @@ class MidoriClient:
             )
         except (TypeError, ValueError):
             self.opencode_go_vision_temperature = 1.0
+        # OpenCode Go は 2026-09-06 以降 x-opencode-session を必須化。
+        # 公式: https://opencode.ai/docs/go/ 「会話ごとに安定したセッションIDを送る」
+        # 欠けると 400 MissingSessionID になる。会話 affinity 用の不透明な安定IDでよい。
+        self.opencode_go_session_id = (
+            self.env.get("OPENCODE_GO_SESSION_ID", "").strip() or str(uuid.uuid4())
+        )
 
     def load_env(self, path):
         self.env = {}
@@ -233,7 +240,20 @@ class MidoriClient:
             return {}
         return parsed if isinstance(parsed, dict) else {}
 
-    def vision_analyze(self, image_data_url: str, question: str, model: Optional[str] = None) -> str:
+    def _opencode_headers(self, session_id: Optional[str] = None) -> Dict[str, str]:
+        """OpenCode Go へのリクエスト用ヘッダー。x-opencode-session は必須。"""
+        sid = (session_id or getattr(self, "opencode_go_session_id", "") or "").strip()
+        if not sid:
+            sid = str(uuid.uuid4())
+            self.opencode_go_session_id = sid
+        return {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.opencode_go_api_key}",
+            "User-Agent": "midori-discord-bot/1.0",
+            "x-opencode-session": sid,
+        }
+
+    def vision_analyze(self, image_data_url: str, question: str, model: Optional[str] = None, session_id: Optional[str] = None) -> str:
         """OpenCode Go の任意モデルに画像と質問を送り、解析結果を返す。"""
         if not self.opencode_go_api_key:
             raise LLMError("OPENCODE_GO_API_KEY が設定されていません。")
@@ -257,7 +277,7 @@ class MidoriClient:
             "temperature": getattr(self, "opencode_go_vision_temperature", 1.0),
             "max_tokens": 4000,
         }
-        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.opencode_go_api_key}"}
+        headers = self._opencode_headers(session_id)
         try:
             response = requests.post(
                 self.opencode_go_url,
@@ -285,7 +305,7 @@ class MidoriClient:
                     f"⚠️ OpenCode Go の {selected_model} がHTTP 503のため、"
                     f"visionを {fallback_model} にフォールバックします"
                 )
-                return self.vision_analyze(image_data_url, question, model=fallback_model)
+                return self.vision_analyze(image_data_url, question, model=fallback_model, session_id=session_id)
             detail = f"HTTP {status_code}" if status_code else "HTTPエラー"
             response_detail = ""
             if exc.response is not None:
