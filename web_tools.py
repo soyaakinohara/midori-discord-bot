@@ -217,8 +217,8 @@ def tool_definitions() -> List[Dict[str, Any]]:
             "function": {
                 "name": "vision_analyze",
                 "description": (
-                    "画像URLをOpenCode Goの指定モデルで解析する。Discord添付画像を解析するときや、"
-                    "画像の内容・文字・図表について質問に答えるときに使う。"
+                    "会話に添付されていないURL上の画像をOpenCode Goの指定モデルで解析する。"
+                    "ユーザーがDiscordに添付した画像はメインLLMに直接届くため、このツールを使う必要はない。"
                 ),
                 "parameters": {
                     "type": "object",

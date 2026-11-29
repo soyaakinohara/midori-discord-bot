@@ -1,5 +1,7 @@
 import json
+import os
 import socket
+import tempfile
 import unittest
 from collections import defaultdict
 from types import SimpleNamespace
@@ -10,6 +12,13 @@ import requests
 from discord_bot import MidoriDiscordBot
 from midori_client import LLMError, MidoriClient
 from web_tools import WebTools, _ReadableHTMLParser, _validate_public_url, tool_definitions
+
+
+def write_env(directory: str, content: str) -> str:
+    path = os.path.join(directory, ".env")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return path
 
 
 class FeatureTests(unittest.TestCase):
@@ -113,6 +122,7 @@ class FeatureTests(unittest.TestCase):
             [{"role": "user", "content": "調べて"}],
             tool_definitions(),
             handler,
+            session_id="session-1",
         )
 
         self.assertEqual(result, "検索結果を確認したよ。")
@@ -121,6 +131,9 @@ class FeatureTests(unittest.TestCase):
         second_messages = client._call_llm_message.call_args_list[1].args[0]
         self.assertEqual(second_messages[-1]["role"], "tool")
         self.assertEqual(second_messages[-1]["tool_call_id"], "call-1")
+        # セッションIDは毎ラウンド渡る（OpenCode Go の x-opencode-session 用）
+        for call in client._call_llm_message.call_args_list:
+            self.assertEqual(call.kwargs["session_id"], "session-1")
 
     def test_tool_loop_honors_cancellation_before_llm_call(self):
         client = object.__new__(MidoriClient)
@@ -144,9 +157,25 @@ class FeatureTests(unittest.TestCase):
             ]
         )
 
-        self.assertIn("[途中で届いたメッセージ 1]", combined)
-        self.assertIn("[途中で届いたメッセージ 2]", combined)
-        self.assertLess(combined.index("最初の依頼"), combined.index("追加の条件"))
+        self.assertIn("[途中で届いたメッセージ 1]", combined["text"])
+        self.assertIn("[途中で届いたメッセージ 2]", combined["text"])
+        self.assertLess(
+            combined["text"].index("最初の依頼"),
+            combined["text"].index("追加の条件"),
+        )
+
+    def test_combine_pending_prompts_keeps_images(self):
+        combined = MidoriDiscordBot._combine_pending_prompts(
+            [
+                {"text": "1枚目", "images": ["discord_attachment:1"]},
+                {"text": "2枚目", "images": ["discord_attachment:2", "discord_attachment:1"]},
+            ]
+        )
+
+        self.assertEqual(
+            combined["images"],
+            ["discord_attachment:1", "discord_attachment:2"],
+        )
 
     def test_user_prompt_contains_sender_identity_and_attachment(self):
         bot = SimpleNamespace(
@@ -177,6 +206,31 @@ class FeatureTests(unittest.TestCase):
         self.assertIn("画像参照ID=discord_attachment:123", prompt)
         self.assertNotIn("https://cdn.discordapp.com/image.png", prompt)
         self.assertNotIn("<@999>", prompt)
+
+    def test_user_prompt_marks_image_as_directly_attached(self):
+        bot = SimpleNamespace(
+            user=None,
+            main_llm_vision=True,
+            _attachment_ref=MidoriDiscordBot._attachment_ref,
+        )
+        message = SimpleNamespace(
+            author=SimpleNamespace(display_name="表示名", name="user_name", id=123),
+            guild=None,
+            channel=SimpleNamespace(id=456),
+            content="これ何？",
+            attachments=[
+                SimpleNamespace(
+                    id=77,
+                    filename="photo.jpg",
+                    content_type="image/jpeg",
+                    url="https://cdn.discordapp.com/photo.jpg",
+                )
+            ],
+        )
+
+        prompt = MidoriDiscordBot._build_user_prompt(bot, message)
+
+        self.assertIn("直接添付されています", prompt)
 
     def test_attachment_reference_restores_original_signed_url(self):
         original = "https://cdn.discordapp.com/attachments/1/2/image.png?ex=original"
@@ -272,7 +326,7 @@ class FeatureTests(unittest.TestCase):
     def test_vision_request_uses_selected_model_and_image_parts(self, post):
         client = object.__new__(MidoriClient)
         client.opencode_go_api_key = "test-key"
-        client.opencode_go_url = "https://opencode.ai/zen/go/v1/chat/completions"
+        client.opencode_go_url = "https://opencode.ai/inference/go/openai/v1/chat/completions"
         client.opencode_go_vision_model = "default-vision"
         client.opencode_go_vision_fallback_model = "kimi-k2.6"
         response = Mock()
@@ -293,10 +347,10 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(payload["messages"][0]["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA")
 
     @patch("midori_client.requests.post")
-    def test_grok_503_falls_back_to_configured_vision_model(self, post):
+    def test_vision_503_falls_back_to_configured_vision_model(self, post):
         client = object.__new__(MidoriClient)
         client.opencode_go_api_key = "test-key"
-        client.opencode_go_url = "https://opencode.ai/zen/go/v1/chat/completions"
+        client.opencode_go_url = "https://opencode.ai/inference/go/openai/v1/chat/completions"
         client.opencode_go_vision_model = "grok-4.5"
         client.opencode_go_vision_fallback_model = "kimi-k2.6"
 
@@ -318,6 +372,294 @@ class FeatureTests(unittest.TestCase):
         tools = WebTools({})
         result = json.loads(tools.run("unknown", {}))
         self.assertIn("error", result)
+
+
+class ProviderSelectionTests(unittest.TestCase):
+    def _response(self, message):
+        response = Mock()
+        response.status_code = 200
+        response.json.return_value = {"choices": [{"message": message}]}
+        return response
+
+    @patch("midori_client.requests.post")
+    def test_opencode_go_uses_new_inference_api_and_session_header(self, post):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = write_env(
+                tmp,
+                "\n".join(
+                    [
+                        "PROVIDER_SELECT=1",
+                        "OPENCODE_GO_API_KEY=test-key",
+                        "OPENCODE_GO_MODEL=deepseek-v4.1-flash",
+                        "OPENCODE_GO_TEMPERATURE=1.0",
+                    ]
+                ),
+            )
+            client = MidoriClient(env_path)
+            post.return_value = self._response({"role": "assistant", "content": "ok"})
+
+            message = client._call_llm_message(
+                [{"role": "user", "content": "こんにちは"}],
+                session_id="ses-channel-1",
+            )
+
+        self.assertEqual(message["content"], "ok")
+        args, kwargs = post.call_args
+        self.assertEqual(
+            args[0],
+            "https://opencode.ai/inference/go/openai/v1/chat/completions",
+        )
+        self.assertEqual(kwargs["json"]["model"], "deepseek-v4.1-flash")
+        self.assertEqual(kwargs["json"]["temperature"], 1.0)
+        self.assertEqual(kwargs["headers"]["x-opencode-session"], "ses-channel-1")
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer test-key")
+
+    @patch("midori_client.requests.post")
+    def test_provider_select_zero_uses_local_endpoint_without_session_header(self, post):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = write_env(
+                tmp,
+                "\n".join(
+                    [
+                        "PROVIDER_SELECT=0",
+                        "LLM_URL=http://127.0.0.1:1234/v1/chat/completions",
+                        "MODEL_ID=local-model",
+                        "LLM_TEMPERATURE=1.2",
+                    ]
+                ),
+            )
+            client = MidoriClient(env_path)
+            post.return_value = self._response({"role": "assistant", "content": "ok"})
+
+            client._call_llm_message(
+                [{"role": "user", "content": "こんにちは"}],
+                session_id="ses-channel-1",
+            )
+
+        args, kwargs = post.call_args
+        self.assertEqual(args[0], "http://127.0.0.1:1234/v1/chat/completions")
+        self.assertEqual(kwargs["json"]["model"], "local-model")
+        self.assertEqual(kwargs["json"]["temperature"], 1.2)
+        self.assertNotIn("x-opencode-session", kwargs["headers"])
+
+    @patch("midori_client.requests.post")
+    def test_lowercase_hyphen_provider_select_is_accepted(self, post):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = write_env(
+                tmp,
+                "\n".join(
+                    [
+                        "provider-select=1",
+                        "OPENCODE_GO_API_KEY=test-key",
+                    ]
+                ),
+            )
+            client = MidoriClient(env_path)
+            post.return_value = self._response({"role": "assistant", "content": "ok"})
+
+            client._call_llm_message([{"role": "user", "content": "hi"}])
+
+        self.assertTrue(client.provider_select)
+        self.assertTrue(
+            post.call_args.args[0].startswith("https://opencode.ai/inference/go/")
+        )
+
+    @patch("midori_client.requests.post")
+    def test_legacy_zen_url_is_migrated_to_inference_api(self, post):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = write_env(
+                tmp,
+                "\n".join(
+                    [
+                        "PROVIDER_SELECT=1",
+                        "OPENCODE_GO_API_KEY=test-key",
+                        "OPENCODE_GO_URL=https://opencode.ai/zen/go/v1/chat/completions",
+                    ]
+                ),
+            )
+            client = MidoriClient(env_path)
+            post.return_value = self._response({"role": "assistant", "content": "ok"})
+            client._call_llm_message([{"role": "user", "content": "hi"}])
+
+        self.assertEqual(
+            client.opencode_go_url,
+            "https://opencode.ai/inference/go/openai/v1/chat/completions",
+        )
+        self.assertEqual(
+            post.call_args.args[0],
+            "https://opencode.ai/inference/go/openai/v1/chat/completions",
+        )
+
+    @patch("midori_client.requests.post")
+    def test_image_parts_are_sent_to_main_llm(self, post):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = write_env(
+                tmp,
+                "PROVIDER_SELECT=1\nOPENCODE_GO_API_KEY=test-key\n",
+            )
+            client = MidoriClient(env_path)
+            post.return_value = self._response({"role": "assistant", "content": "赤だね"})
+
+            content = [
+                {"type": "text", "text": "何色？"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,AAAA"},
+                },
+            ]
+            client._call_llm_message([{"role": "user", "content": content}])
+
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["messages"][0]["content"], content)
+
+
+class ImagePipelineTests(unittest.TestCase):
+    def _bot(self, cache_dir, max_images=6):
+        bot = object.__new__(MidoriDiscordBot)
+        bot.image_cache_dir = cache_dir
+        bot.main_llm_vision = True
+        bot.max_images_per_request = max_images
+        bot.max_images_per_message = 4
+        bot.attachment_refs = {}
+        bot.contexts = {}
+        return bot
+
+    def _write_cache(self, bot, ref, data_url="data:image/png;base64,AAAA"):
+        path = bot._image_cache_path(ref)
+        with open(path, "w", encoding="ascii") as f:
+            f.write(data_url)
+        return data_url
+
+    def test_register_attachments_caches_image_and_returns_ref(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = self._bot(tmp)
+            bot.web_tools = SimpleNamespace(  # type: ignore[assignment]
+                fetch_image_as_data_url=lambda url: "data:image/png;base64,AAAA"
+            )
+            message = SimpleNamespace(
+                attachments=[
+                    SimpleNamespace(
+                        id=11,
+                        filename="x.png",
+                        content_type="image/png",
+                        proxy_url="https://media.discordapp.net/x.png",
+                        url="https://cdn.discordapp.com/x.png",
+                    ),
+                    SimpleNamespace(
+                        id=12,
+                        filename="note.txt",
+                        content_type="text/plain",
+                        proxy_url="https://media.discordapp.net/note.txt",
+                        url="https://cdn.discordapp.com/note.txt",
+                    ),
+                ]
+            )
+
+            with patch("discord_bot.save_contexts"):
+                refs = bot._register_attachments("channel-1", message)
+
+            self.assertEqual(refs, ["discord_attachment:11"])
+            self.assertTrue(os.path.exists(bot._image_cache_path("discord_attachment:11")))
+            self.assertIn("discord_attachment:12", bot.attachment_refs["channel-1"])
+
+    def test_add_exchange_stores_reference_not_base64(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = self._bot(tmp)
+            ref = "discord_attachment:5"
+            with patch("discord_bot.save_contexts"):
+                bot.add_exchange(
+                    "channel-1",
+                    {"text": "この画像は？", "images": [ref]},
+                    "かわいいね",
+                )
+
+            stored = bot.contexts["channel-1"]["messages"][0]["content"]
+
+        self.assertEqual(stored[0], {"type": "text", "text": "この画像は？"})
+        self.assertEqual(
+            stored[1]["image_url"]["url"],
+            f"attachment://{ref}",
+        )
+        self.assertFalse(stored[1]["image_url"]["url"].startswith("data:"))
+
+    def test_resolve_messages_images_replaces_reference_with_data_url(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = self._bot(tmp)
+            ref = "discord_attachment:9"
+            data_url = self._write_cache(bot, ref)
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "見て"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"attachment://{ref}"},
+                        },
+                    ],
+                }
+            ]
+
+            resolved = bot._resolve_messages_images(messages, "channel-1")
+
+        self.assertEqual(resolved[0]["content"][1]["image_url"]["url"], data_url)
+        # 元の履歴（参照ID）は書き換えない
+        self.assertEqual(
+            messages[0]["content"][1]["image_url"]["url"],
+            f"attachment://{ref}",
+        )
+
+    def test_oldest_images_are_dropped_over_request_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = self._bot(tmp, max_images=1)
+            older = "discord_attachment:1"
+            newer = "discord_attachment:2"
+            self._write_cache(bot, older)
+            self._write_cache(bot, newer)
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"attachment://{older}"}}
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"attachment://{newer}"}}
+                    ],
+                },
+            ]
+
+            resolved = bot._resolve_messages_images(messages, "channel-1")
+
+        self.assertEqual(resolved[0]["content"], [])
+        self.assertEqual(
+            resolved[1]["content"][0]["image_url"]["url"],
+            "data:image/png;base64,AAAA",
+        )
+
+    def test_vision_disabled_strips_image_parts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = self._bot(tmp)
+            bot.main_llm_vision = False
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "見て"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "attachment://discord_attachment:1"},
+                        },
+                    ],
+                }
+            ]
+
+            resolved = bot._resolve_messages_images(messages, "channel-1")
+
+        self.assertIsInstance(resolved[0]["content"], str)
+        self.assertIn("直接添付されていません", resolved[0]["content"])
 
 
 class AsyncFeatureTests(unittest.IsolatedAsyncioTestCase):
@@ -356,9 +698,9 @@ class AsyncFeatureTests(unittest.IsolatedAsyncioTestCase):
         await bot._process_channel_queue("channel-1", channel)
 
         self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0], "最初の依頼")
-        self.assertIn("最初の依頼", calls[1])
-        self.assertIn("追加の依頼", calls[1])
+        self.assertEqual(calls[0]["text"], "最初の依頼")
+        self.assertIn("最初の依頼", calls[1]["text"])
+        self.assertIn("追加の依頼", calls[1]["text"])
         bot._send_response.assert_awaited_once_with(channel, "統合後の応答")
         bot.add_exchange.assert_called_once()
 

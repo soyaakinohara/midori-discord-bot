@@ -4,3 +4,4 @@ __pycache__/
 *.py[cod]
 .env
 discord_contexts.json
+image_cache/
