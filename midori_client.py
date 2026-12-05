@@ -50,6 +50,8 @@ class GenerationCancelled(LLMError):
 class MidoriClient:
     def __init__(self, env_path=".env"):
         self.load_env(env_path)
+        # Chat Completions が返す直近のモデル名と性能情報。
+        self.last_request_stats: Optional[Dict[str, Any]] = None
 
         # --- メインLLMの選択 ---
         # PROVIDER_SELECT=1 で OpenCode Go、0 でローカルモデル。
@@ -333,6 +335,12 @@ class MidoriClient:
 
             if not isinstance(message, dict):
                 raise LLMError(f"{label}の応答形式が想定と異なります。")
+
+            timings = result.get("timings") if isinstance(result, dict) else None
+            self.last_request_stats = {
+                "model": result.get("model") if isinstance(result, dict) else None,
+                "timings": timings if isinstance(timings, dict) else {},
+            }
             return message
 
         raise LLMError(f"{label}へのリクエストに失敗しました。") from last_error
@@ -349,18 +357,41 @@ class MidoriClient:
         return f"{label} エラー: HTTP {status}.{suffix}"
 
     @staticmethod
+    def _strip_thinking_tags(text: str) -> str:
+        """公開するテキストから <think> の推論区間とタグを除去する。"""
+        if not text:
+            return ""
+        # 閉じた推論ブロックを削除し、終端で切れた未閉鎖ブロックも表に出さない。
+        text = re.sub(
+            r"<think\b[^>]*>.*?</think\s*>",
+            "",
+            text,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        text = re.sub(
+            r"<think\b[^>]*>.*\Z",
+            "",
+            text,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        # サーバー側で推論を分離した後に残った単独の閉じタグも取り除く。
+        return re.sub(r"</?think\b[^>]*>", "", text, flags=re.IGNORECASE).strip()
+
+    @staticmethod
     def _content_to_text(content: Any) -> str:
         if isinstance(content, str):
-            return content
-        if isinstance(content, list):
+            text = content
+        elif isinstance(content, list):
             parts = []
             for part in content:
                 if isinstance(part, str):
                     parts.append(part)
                 elif isinstance(part, dict) and part.get("type") == "text":
                     parts.append(str(part.get("text", "")))
-            return "".join(parts)
-        return "" if content is None else str(content)
+            text = "".join(parts)
+        else:
+            text = "" if content is None else str(content)
+        return MidoriClient._strip_thinking_tags(text)
 
     def _call_llm(self, messages, temperature=None, max_tokens=20000, session_id=None):
         """LLMサーバーに問い合わせる（既存の単発チャット用）。"""

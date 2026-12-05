@@ -1,6 +1,7 @@
 import os
 import json
 import re
+import math
 import asyncio
 import logging
 import threading
@@ -120,6 +121,55 @@ class MidoriDiscordBot(commands.Bot):
             elif c.strip():
                 logger.warning(f"無効なチャンネル指定をスキップ: {c.strip()}")
 
+    @staticmethod
+    def _format_rate(timings: Any, key: str) -> str:
+        """Chat Completions の timing 値を /status 用に整形する。"""
+        if not isinstance(timings, dict):
+            return "未取得"
+        value = timings.get(key)
+        if value is None:
+            return "未取得"
+        try:
+            rate = float(value)
+        except (TypeError, ValueError):
+            return "未取得"
+        if not math.isfinite(rate) or rate < 0:
+            return "未取得"
+        return f"{rate:.1f} tok/s"
+
+    def _format_status(self, channel_id: str) -> str:
+        """直近のAPI応答モデルとprefill/decode速度を含む状態表示を作る。"""
+        provider = "OpenCode Go" if self.midori.provider_select else "ローカル"
+        image_mode = (
+            "メインLLMへ直接添付" if self.main_llm_vision else "参照ID + vision_analyze"
+        )
+        last_stats = getattr(self.midori, "last_request_stats", None)
+        if isinstance(last_stats, dict):
+            returned_model = last_stats.get("model")
+            timings = last_stats.get("timings")
+        else:
+            returned_model = None
+            timings = None
+        model_name = str(returned_model) if returned_model else "まだ取得なし"
+        prefill = self._format_rate(timings, "prompt_per_second")
+        decode = self._format_rate(timings, "predicted_per_second")
+        header = (
+            f"🧠 メインLLM: {provider}\n"
+            f"📦 直近応答モデル: {model_name}\n"
+            f"⚡ Prefill: {prefill} | Decode: {decode}\n"
+            f"🖼 画像: {image_mode}"
+        )
+
+        ctx_data = self.contexts.get(channel_id)
+        if not ctx_data:
+            return f"{header}\n📭 このチャンネルにはまだコンテキストがありません。"
+        messages = ctx_data.get("messages", [])
+        updated = ctx_data.get("last_updated", "不明")
+        return (
+            f"{header}\n📝 コンテキストメッセージ数: {len(messages)}件"
+            f"\n🕒 最終更新: {updated}"
+        )
+
     async def setup_hook(self):
         # 毎朝7時に全コンテキストリセット
         self.scheduler.add_job(self.reset_all_contexts, "cron", hour=7, minute=0, id="daily_reset")
@@ -135,23 +185,7 @@ class MidoriDiscordBot(commands.Bot):
         @self.tree.command(name="status", description="現在のコンテキスト状態を確認します")
         async def status_cmd(interaction: discord.Interaction):
             channel_id = self._channel_key(interaction.channel)
-            provider = "OpenCode Go" if self.midori.provider_select else "ローカル"
-            image_mode = (
-                "メインLLMへ直接添付" if self.main_llm_vision else "参照ID + vision_analyze"
-            )
-            header = (
-                f"🧠 メインLLM: {provider} ({self.midori.active_model})\n"
-                f"🖼 画像: {image_mode}"
-            )
-            ctx_data = self.contexts.get(channel_id)
-            if not ctx_data:
-                await interaction.response.send_message(f"{header}\n📭 このチャンネルにはまだコンテキストがありません。")
-                return
-            messages = ctx_data.get("messages", [])
-            updated = ctx_data.get("last_updated", "不明")
-            await interaction.response.send_message(
-                f"{header}\n📝 コンテキストメッセージ数: {len(messages)}件\n🕒 最終更新: {updated}"
-            )
+            await interaction.response.send_message(self._format_status(channel_id))
 
     async def on_ready(self):
         logger.info(f"✅ 起動: {self.user} | Guilds: {len(self.guilds)}")

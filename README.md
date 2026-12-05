@@ -12,7 +12,7 @@
 - **Web ツール** — `web_search` / `web_fetch` / `vision_analyze` のツール呼び出しに対応
 - **プロバイダー切り替え** — `PROVIDER_SELECT` でローカルと OpenCode Go を切り替え
 - **新しい OpenCode API** — `/inference/go` と必須の `x-opencode-session` に対応
-- **スラッシュコマンド** — `/ctxreset` と `/status`（現在の provider / model も表示）
+- **スラッシュコマンド** — `/ctxreset` と `/status`（直近のAPI応答モデル・prefill/decode速度も表示）
 - **長文分割** — 2,000文字を超える応答は分割して投稿
 
 ## 動作の流れ
@@ -136,7 +136,7 @@ Chat Completions は OpenCode 側で Responses / Anthropic Messages / Gemini に
 | コマンド | 説明 |
 | --- | --- |
 | `/ctxreset` | このチャンネルの会話コンテキストをリセット |
-| `/status` | コンテキスト件数・最終更新・現在の provider / model・画像モードを表示 |
+| `/status` | 現在のprovider・直近レスポンスのモデル名・prefill/decode速度・画像モード・コンテキスト件数・最終更新を表示 |
 
 ## テスト
 

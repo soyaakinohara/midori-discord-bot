@@ -22,6 +22,97 @@ def write_env(directory: str, content: str) -> str:
 
 
 class FeatureTests(unittest.TestCase):
+    @patch("midori_client.requests.post")
+    def test_post_chat_records_model_and_prefill_decode_metrics(self, post):
+        timings = {
+            "prompt_n": 23,
+            "prompt_per_second": 219.3,
+            "predicted_n": 10,
+            "predicted_per_second": 31.7,
+        }
+        response = Mock()
+        response.status_code = 200
+        response.json.return_value = {
+            "model": "model-returned-by-server",
+            "timings": timings,
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        }
+        post.return_value = response
+        client = object.__new__(MidoriClient)
+
+        message = client._post_chat(
+            "http://127.0.0.1:47832/v1/chat/completions",
+            {"messages": []},
+            {"Content-Type": "application/json"},
+            label="ローカルLLM",
+        )
+
+        self.assertEqual(message["content"], "ok")
+        self.assertEqual(
+            client.last_request_stats,
+            {"model": "model-returned-by-server", "timings": timings},
+        )
+
+    def test_status_shows_returned_model_and_prefill_decode_rates(self):
+        bot = object.__new__(MidoriDiscordBot)
+        midori = object.__new__(MidoriClient)
+        midori.provider_select = False
+        midori.last_request_stats = {
+            "model": "model-returned-by-server",
+            "timings": {
+                "prompt_per_second": 219.3,
+                "predicted_per_second": 31.7,
+            },
+        }
+        bot.midori = midori
+        bot.main_llm_vision = True
+        bot.contexts = {}
+
+        status = bot._format_status("channel-1")
+
+        self.assertIn("model-returned-by-server", status)
+        self.assertIn("Prefill: 219.3 tok/s", status)
+        self.assertIn("Decode: 31.7 tok/s", status)
+
+    def test_status_marks_model_and_rates_unavailable_before_first_response(self):
+        bot = object.__new__(MidoriDiscordBot)
+        midori = object.__new__(MidoriClient)
+        midori.provider_select = False
+        midori.last_request_stats = None
+        bot.midori = midori
+        bot.main_llm_vision = True
+        bot.contexts = {}
+
+        status = bot._format_status("channel-1")
+
+        self.assertIn("直近応答モデル: まだ取得なし", status)
+        self.assertIn("Prefill: 未取得", status)
+        self.assertIn("Decode: 未取得", status)
+
+    def test_chat_with_tools_does_not_return_thinking_markers_or_reasoning(self):
+        client = object.__new__(MidoriClient)
+        client._call_llm_message = Mock(
+            return_value={
+                "role": "assistant",
+                "content": "<think>内部推論</think>回答です。</think>",
+                "reasoning_content": "reasoning field must stay hidden",
+            }
+        )
+
+        result = client.chat_with_tools(
+            [{"role": "user", "content": "こんにちは"}],
+            tool_definitions(),
+            Mock(),
+        )
+
+        self.assertEqual(result, "回答です。")
+
+    def test_unclosed_thinking_block_is_not_returned(self):
+        self.assertEqual(
+            MidoriClient._content_to_text("前文 <think>途中で切れた推論"),
+            "前文",
+        )
+
     def test_tool_definitions_include_requested_tools(self):
         names = {tool["function"]["name"] for tool in tool_definitions()}
         self.assertEqual(names, {"web_search", "web_fetch", "vision_analyze"})
